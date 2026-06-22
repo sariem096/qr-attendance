@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>QR Attendance</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    *  { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: var(--tg-theme-bg-color, #0f1117);
+      color: var(--tg-theme-text-color, #e2e8f0);
+      min-height: 100vh;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: var(--tg-theme-secondary-bg-color, #1a1d27);
+      border-radius: 14px;
+      padding: 22px;
+    }
+    h1  { font-size: 1.15rem; margin-bottom: 6px; }
+    .sub { font-size: .85rem; opacity: .6; margin-bottom: 18px; }
+
+    .btn {
+      display: block; width: 100%;
+      padding: 14px; border: none; border-radius: 10px;
+      font-size: 1rem; font-weight: 600; cursor: pointer;
+      background: var(--tg-theme-button-color, #5b6ef5);
+      color: var(--tg-theme-button-text-color, #fff);
+      transition: opacity .15s;
+    }
+    .btn:active { opacity: .7; }
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid rgba(255,255,255,.2);
+      color: inherit;
+      margin-top: 10px;
+    }
+
+    .staff-row {
+      display: flex; align-items: center; gap: 14px;
+      background: rgba(255,255,255,.05);
+      border-radius: 10px; padding: 14px; margin-bottom: 16px;
+    }
+    .avatar {
+      width: 46px; height: 46px; border-radius: 50%;
+      background: var(--tg-theme-button-color, #5b6ef5);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 700; font-size: 1.1rem; color: #fff; flex-shrink: 0;
+    }
+    .staff-name { font-weight: 700; }
+    .staff-pos  { font-size: .82rem; opacity: .6; }
+    .type-badge {
+      display: inline-block; margin-top: 5px;
+      font-size: .75rem; font-weight: 700;
+      padding: 2px 10px; border-radius: 20px;
+    }
+    .IN  { background: rgba(34,197,94,.2);  color: #86efac; }
+    .OUT { background: rgba(245,158,11,.2); color: #fcd34d; }
+
+    textarea {
+      width: 100%;
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.12);
+      border-radius: 10px; color: inherit;
+      padding: 12px; font-family: inherit;
+      font-size: .9rem; resize: vertical; min-height: 80px;
+      margin-bottom: 14px;
+    }
+
+    .alert {
+      padding: 12px 16px; border-radius: 10px;
+      font-size: .88rem;
+    }
+    .err  { background: rgba(239,68,68,.15); color: #fca5a5; }
+    .info { background: rgba(99,102,241,.15); color: #a5b4fc; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+<!-- ── Step 1: Scan ── -->
+<div id="step-scan" class="card">
+  <h1>📷 QR Attendance</h1>
+  <p class="sub">Tap to scan your staff badge QR code.</p>
+  <button class="btn" id="btn-scan">Scan QR Badge</button>
+  <div id="scan-err" class="alert err hidden"></div>
+</div>
+
+<!-- ── Step 2: Confirm ── -->
+<div id="step-confirm" class="card hidden">
+  <h1>Confirm Attendance</h1>
+  <p class="sub">Add a reason if needed, then confirm.</p>
+
+  <div class="staff-row">
+    <div class="avatar" id="avatar"></div>
+    <div>
+      <div class="staff-name" id="s-name"></div>
+      <div class="staff-pos"  id="s-pos"></div>
+      <span class="type-badge" id="s-type"></span>
+    </div>
+  </div>
+
+  <textarea id="reason" placeholder="Reason (optional) — e.g. Field visit, Remote…"></textarea>
+  <button class="btn"       id="btn-confirm">✅ Submit Attendance</button>
+  <button class="btn btn-ghost" id="btn-back">↩ Scan Again</button>
+</div>
+
+<script>
+  const tg = window.Telegram?.WebApp;
+  tg?.ready();
+  tg?.expand();
+
+  /* ── state ── */
+  let scannedCode = '';
+  let staffInfo   = {};
+  let checkType   = 'IN';
+
+  /* ── helpers ── */
+  const $ = (id) => document.getElementById(id);
+  function showErr(elId, msg) {
+    const el = $(elId);
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    setTimeout(() => el.classList.add('hidden'), 5000);
+  }
+
+  /* ── Scan button ── */
+  $('btn-scan').addEventListener('click', () => {
+    if (!tg?.showScanQrPopup) {
+      showErr('scan-err', '⚠️ QR scan not supported. Update Telegram app.');
+      return;
+    }
+    tg.showScanQrPopup({ text: 'Point camera at your staff ID badge' }, (qrText) => {
+      tg.closeScanQrPopup();
+      processQR(qrText);
+      return true;  // close popup after first scan
+    });
+  });
+
+  /* ── Process scanned text ── */
+  function processQR(raw) {
+    const code = (raw || '').trim().toUpperCase();
+
+    if (!code.startsWith('STF')) {
+      showErr('scan-err', `❌ Invalid QR: "${raw}". Scan your staff badge.`);
+      return;
+    }
+
+    scannedCode = code;
+
+    /* Derive IN/OUT from time */
+    const hour = new Date().getHours();
+    checkType  = hour < 12 ? 'IN' : 'OUT';
+
+    /* Populate modal — staff info comes from bot after sendData()
+       For the UI we just show the ID; bot will look up the name. */
+    $('avatar').textContent = code.replace('STF', '');
+    $('s-name').textContent  = `Staff ID: ${code}`;
+    $('s-pos').textContent   = 'Position will be confirmed by bot.';
+    $('s-type').textContent  = checkType === 'IN' ? '🟢 Check-In' : '🟡 Check-Out';
+    $('s-type').className    = `type-badge ${checkType}`;
+
+    $('step-scan').classList.add('hidden');
+    $('step-confirm').classList.remove('hidden');
+  }
+
+  /* ── Confirm button — send via Telegram, NO fetch ── */
+  $('btn-confirm').addEventListener('click', () => {
+    if (!scannedCode) return;
+
+    const payload = JSON.stringify({
+      qrcode: scannedCode,
+      reason: $('reason').value.trim(),
+    });
+
+    if (!tg?.sendData) {
+      alert('sendData not available. Open via bot keyboard button.');
+      return;
+    }
+
+    tg.sendData(payload);   // ← sends to bot, closes mini app
+  });
+
+  /* ── Back button ── */
+  $('btn-back').addEventListener('click', () => {
+    scannedCode = '';
+    $('reason').value = '';
+    $('step-confirm').classList.add('hidden');
+    $('step-scan').classList.remove('hidden');
+  });
+</script>
+</body>
+</html>
